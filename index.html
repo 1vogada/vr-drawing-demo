@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Air Draw: draw in VR</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#10141c;color:#eef2f7;font:16px/1.45 system-ui,sans-serif}
+  canvas{position:fixed;inset:0;touch-action:none;cursor:crosshair}
+  header{position:fixed;left:20px;top:16px;pointer-events:none;max-width:340px}
+  h1{margin:0 0 4px;font-size:22px}
+  p{margin:0;color:#a9b4c4;font-size:14px}
+  #enter{position:fixed;left:50%;bottom:88px;transform:translateX(-50%);padding:18px 44px;font-size:22px;font-weight:700;border:0;border-radius:14px;background:#ffd23f;color:#17130a;cursor:pointer;white-space:nowrap}
+  #enter:disabled{background:#2a3140;color:#a9b4c4;font-size:15px;font-weight:500;padding:12px 22px;cursor:default}
+  #bar{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);display:flex;gap:10px;align-items:center}
+  #bar button{min-height:44px;padding:0 16px;border:1px solid #3a4457;border-radius:10px;background:#1b2230;color:inherit;font:inherit;cursor:pointer}
+  #swatch{display:inline-block;width:16px;height:16px;border-radius:50%;vertical-align:-3px;margin-right:8px}
+  button:focus-visible,input:focus-visible{outline:3px solid #fff;outline-offset:2px}
+  input{width:90px}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<header><h1>Air Draw</h1><p>Headset: trigger draws, A/X colour, B/Y undo (hold to clear), stick up/down brush size.<br>Here: drag to draw, right-drag or two fingers to orbit.</p></header>
+<button id="enter" disabled>Checking for a headset…</button>
+<div id="bar">
+  <button id="colour"><span id="swatch"></span>Colour</button>
+  <input id="size" type="range" min="2" max="30" value="8" aria-label="Brush size">
+  <button id="undo">Undo</button><button id="clear">Clear</button>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const $ = id => document.getElementById(id);
+const COLOURS = [0xffd23f, 0xff4d6d, 0x3ddc97, 0x3fa7ff, 0xb26bff, 0xff8c42, 0xffffff];
+const SIDES = 8, MAX = 800, UP = new THREE.Vector3(0, 1, 0), RIGHT = new THREE.Vector3(1, 0, 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const BG = new THREE.Color(0x10141c);
+scene.background = BG;
+const camera = new THREE.PerspectiveCamera(60, 1, 0.01, 50);
+camera.position.set(0, 1.45, 0.9);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x556070, 2.2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(1, 3, 2); scene.add(sun);
+const grid = new THREE.GridHelper(8, 16, 0x3a4457, 0x232b3a); scene.add(grid);
+
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.target.set(0, 1.3, -0.6);
+orbit.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
+orbit.touches = { ONE: null, TWO: THREE.TOUCH.DOLLY_ROTATE };
+orbit.update();
+
+// A stroke is one tube whose rings are appended while drawing.
+const strokes = [];
+class Stroke {
+  constructor(colour, p, r) {
+    this.pos = new THREE.BufferAttribute(new Float32Array(MAX * SIDES * 3), 3).setUsage(THREE.DynamicDrawUsage);
+    this.nor = new THREE.BufferAttribute(new Float32Array(MAX * SIDES * 3), 3).setUsage(THREE.DynamicDrawUsage);
+    const idx = new Uint16Array((MAX - 1) * SIDES * 6);
+    for (let i = 0, k = 0; i < MAX - 1; i++) for (let s = 0; s < SIDES; s++) {
+      const a = i * SIDES + s, b = i * SIDES + (s + 1) % SIDES, c = a + SIDES, d = b + SIDES;
+      idx.set([a, b, c, b, d, c], k); k += 6;
+    }
+    this.geo = new THREE.BufferGeometry();
+    this.geo.setAttribute('position', this.pos);
+    this.geo.setAttribute('normal', this.nor);
+    this.geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    this.geo.setDrawRange(0, 0);
+    this.group = new THREE.Group();
+    this.mat = new THREE.MeshStandardMaterial({ color: colour, roughness: .45, side: THREE.DoubleSide });
+    const mesh = new THREE.Mesh(this.geo, this.mat); mesh.frustumCulled = false;
+    this.ball = new THREE.SphereGeometry(1, 12, 8);
+    this.start = new THREE.Mesh(this.ball, this.mat); this.end = new THREE.Mesh(this.ball, this.mat);
+    for (const m of [this.start, this.end]) { m.position.copy(p); m.scale.setScalar(r); }
+    this.group.add(mesh, this.start, this.end); scene.add(this.group);
+    this.n = 0; this.last = p.clone(); this.lastR = r; this.normal = new THREE.Vector3();
+    strokes.push(this);
+  }
+  ring(p, r, t) {
+    const n = this.normal.addScaledVector(t, -this.normal.dot(t));
+    if (n.lengthSq() < 1e-4) n.crossVectors(t, Math.abs(t.y) < .9 ? UP : RIGHT);
+    n.normalize();
+    const b = new THREE.Vector3().crossVectors(t, n);
+    for (let s = 0; s < SIDES; s++) {
+      const a = s / SIDES * Math.PI * 2, c = Math.cos(a), d = Math.sin(a), i = this.n * SIDES + s;
+      const x = n.x * c + b.x * d, y = n.y * c + b.y * d, z = n.z * c + b.z * d;
+      this.nor.setXYZ(i, x, y, z);
+      this.pos.setXYZ(i, p.x + x * r, p.y + y * r, p.z + z * r);
+    }
+    this.n++;
+  }
+  add(p, r) {
+    if (this.n >= MAX) return false;
+    if (p.distanceTo(this.last) < Math.max(.002, r * .3)) return true;
+    const t = p.clone().sub(this.last).normalize();
+    if (!this.n) this.ring(this.last, this.lastR, t);
+    this.ring(p, r, t);
+    this.last.copy(p); this.lastR = r;
+    this.end.position.copy(p); this.end.scale.setScalar(r);
+    this.pos.needsUpdate = this.nor.needsUpdate = true;
+    this.geo.setDrawRange(0, (this.n - 1) * SIDES * 6);
+    return true;
+  }
+  dispose() { scene.remove(this.group); this.geo.dispose(); this.ball.dispose(); this.mat.dispose(); }
+}
+const pens = [];
+function forget(s) { for (const p of pens) if (p.stroke === s) { p.stroke = null; p.drawing = false; } }
+function undo() { const s = strokes.pop(); if (s) { forget(s); s.dispose(); } }
+function clearAll() { while (strokes.length) undo(); }
+function extend(pen, p) {
+  if (!pen.stroke || !pen.stroke.add(p, pen.radius)) {
+    const from = pen.stroke ? pen.stroke.last.clone() : p;
+    pen.stroke = new Stroke(COLOURS[pen.colour], from, pen.radius);
+    pen.stroke.add(p, pen.radius);
+  }
+}
+
+// Controllers: each hand has its own colour and brush size.
+const TIP = new THREE.Vector3(0, 0, -.06);
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  const pen = { c, colour: i * 3, radius: .006, drawing: false, stroke: null, src: null, a: false, b: 0 };
+  pen.tip = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), new THREE.MeshBasicMaterial());
+  pen.tip.position.copy(TIP);
+  const wand = new THREE.Mesh(new THREE.CylinderGeometry(.003, .008, .09, 10), new THREE.MeshStandardMaterial({ color: 0xd5dbe5 }));
+  wand.rotation.x = -Math.PI / 2; wand.position.z = -.01;
+  c.add(pen.tip, wand); scene.add(c); pens.push(pen);
+  c.addEventListener('connected', e => { pen.src = e.data; });
+  c.addEventListener('disconnected', () => { pen.src = null; pen.drawing = false; pen.stroke = null; });
+  c.addEventListener('selectstart', () => { pen.drawing = true; pen.stroke = null; });
+  c.addEventListener('selectend', () => { pen.drawing = false; pen.stroke = null; });
+}
+const pulse = pen => pen.src?.gamepad?.hapticActuators?.[0]?.pulse?.(.4, 40);
+function updatePen(pen, dt, now) {
+  const g = pen.src?.gamepad;
+  if (g) {
+    const a = !!g.buttons[4]?.pressed, b = !!g.buttons[5]?.pressed;
+    if (a && !pen.a) { pen.colour = (pen.colour + 1) % COLOURS.length; pen.stroke = null; pulse(pen); }
+    pen.a = a;
+    if (b && !pen.b) { undo(); pulse(pen); pen.b = now; }
+    else if (b && pen.b > 0 && now - pen.b > 800) { clearAll(); pulse(pen); pen.b = -1; }
+    else if (!b) pen.b = 0;
+    const y = g.axes[3] ?? 0;
+    if (Math.abs(y) > .2) pen.radius = THREE.MathUtils.clamp(pen.radius * Math.exp(-y * dt * 1.8), .0015, .05);
+  }
+  pen.tip.scale.setScalar(pen.radius);
+  pen.tip.material.color.setHex(COLOURS[pen.colour]);
+  if (pen.drawing && pen.c.visible) extend(pen, pen.c.localToWorld(TIP.clone()));
+}
+
+// Mouse and touch: draw on a plane facing the camera.
+const desk = { colour: 0, radius: .008, stroke: null, drawing: false }; pens.push(desk);
+const ray = new THREE.Raycaster(), plane = new THREE.Plane(), touches = new Set(), cv = renderer.domElement;
+function deskPoint(e) {
+  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), camera);
+  plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()), orbit.target);
+  return ray.ray.intersectPlane(plane, new THREE.Vector3());
+}
+cv.addEventListener('pointerdown', e => {
+  touches.add(e.pointerId);
+  if (touches.size > 1) { if (desk.drawing && desk.stroke === strokes.at(-1) && desk.stroke) undo(); desk.drawing = false; desk.stroke = null; return; }
+  if (e.button !== 0 || renderer.xr.isPresenting) return;
+  desk.drawing = true; desk.stroke = null;
+  const p = deskPoint(e); if (p) extend(desk, p);
+});
+cv.addEventListener('pointermove', e => {
+  if (!desk.drawing) return;
+  for (const m of (e.getCoalescedEvents?.().length ? e.getCoalescedEvents() : [e])) { const p = deskPoint(m); if (p) extend(desk, p); }
+});
+const lift = e => { touches.delete(e.pointerId); desk.drawing = false; desk.stroke = null; };
+addEventListener('pointerup', lift); addEventListener('pointercancel', lift);
+const paint = () => { $('swatch').style.background = '#' + COLOURS[desk.colour].toString(16).padStart(6, '0'); };
+paint();
+$('colour').onclick = () => { desk.colour = (desk.colour + 1) % COLOURS.length; paint(); };
+$('size').oninput = e => { desk.radius = e.target.value / 1000; };
+$('undo').onclick = undo; $('clear').onclick = clearAll;
+
+// Entering: passthrough first, plain VR if that is not available.
+const btn = $('enter'); let modes = [];
+async function detect() {
+  if (!navigator.xr) { btn.textContent = 'No headset here. Open this page in the Quest browser, or draw with the mouse.'; return; }
+  for (const m of ['immersive-ar', 'immersive-vr']) if (await navigator.xr.isSessionSupported(m).catch(() => false)) modes.push(m);
+  btn.disabled = !modes.length;
+  btn.textContent = modes.length ? 'Enter VR' : 'No headset found. Draw with the mouse.';
+}
+detect();
+let saved;
+btn.onclick = async () => {
+  const cur = renderer.xr.getSession(); if (cur) return cur.end();
+  btn.disabled = true; let err;
+  for (const m of modes) {
+    try {
+      const s = await navigator.xr.requestSession(m, { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking'] });
+      saved = camera.position.clone(); orbit.enabled = false;
+      const ar = m === 'immersive-ar'; scene.background = ar ? null : BG; grid.visible = !ar;
+      s.addEventListener('end', () => {
+        scene.background = BG; grid.visible = true;
+        for (const p of pens) { p.drawing = false; p.stroke = null; }
+        setTimeout(() => { camera.position.copy(saved); camera.scale.setScalar(1); camera.fov = 60; orbit.enabled = true; orbit.update(); resize(); });
+      });
+      await renderer.xr.setSession(s); err = null; break;
+    } catch (e) { err = e; }
+  }
+  btn.disabled = false; btn.textContent = err ? 'Could not start. Tap to try again' : 'Enter VR';
+  if (err) console.error(err);
+};
+
+function resize() {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight);
+}
+addEventListener('resize', resize); resize();
+let prev = 0;
+renderer.setAnimationLoop(now => {
+  const dt = Math.min((now - prev) / 1000, .1); prev = now;
+  for (const pen of pens) if (pen.c) { if (renderer.xr.isPresenting) updatePen(pen, dt, now); else pen.c.visible = false; }
+  renderer.render(scene, camera);
+});
+window.__airdraw = { strokes, pens, updatePen };
+</script>
+</body>
+</html>
